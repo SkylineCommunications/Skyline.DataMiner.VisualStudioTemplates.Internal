@@ -7,6 +7,10 @@ on:
         description: PR number in Skyline.DataMiner.VisualStudioTemplates.Internal
         required: true
         type: number
+  # A "/copy-to-public" PR comment triggers the copy. issue_comment always runs the workflow
+  # from the default branch, and the PR head is only checked out as data to build a patch.
+  issue_comment:
+    types: [created]
 
 permissions:
   contents: read
@@ -14,9 +18,30 @@ permissions:
 
 jobs:
   copy:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.issue.pull_request && startsWith(github.event.comment.body, '/copy-to-public'))
+    concurrency:
+      group: copy-pr-to-public-${{ github.event.issue.number || inputs.pr_number }}
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    env:
+      PR_NUMBER: ${{ github.event.issue.number || inputs.pr_number }}
     steps:
+      - name: Verify the command was posted by a repository admin
+        if: github.event_name == 'issue_comment'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ACTOR: ${{ github.event.comment.user.login }}
+        run: |
+          set -euo pipefail
+          permission=$(gh api "repos/$GITHUB_REPOSITORY/collaborators/$ACTOR/permission" --jq '.permission')
+          if [[ "$permission" != "admin" ]]; then
+            echo "::error::Only repository admins can run /copy-to-public; $ACTOR has '$permission' permission."
+            exit 1
+          fi
+
       - name: Check Public repository access
         env:
           VS_TEMPLATES_REPO_TOKEN: ${{ secrets.VS_TEMPLATES_REPO_TOKEN }}
@@ -30,7 +55,7 @@ jobs:
       - name: Check out source PR
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: refs/pull/${{ inputs.pr_number }}/head
+          ref: refs/pull/${{ env.PR_NUMBER }}/head
           path: source
           fetch-depth: 0
           persist-credentials: false
@@ -40,7 +65,6 @@ jobs:
         working-directory: source
         env:
           GH_TOKEN: ${{ github.token }}
-          PR_NUMBER: ${{ inputs.pr_number }}
         run: |
           set -euo pipefail
           gh pr view "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" \
@@ -71,7 +95,6 @@ jobs:
         id: push
         working-directory: public
         env:
-          PR_NUMBER: ${{ inputs.pr_number }}
           MERGE_BASE: ${{ steps.patch.outputs.merge_base }}
         run: |
           set -euo pipefail
@@ -103,7 +126,6 @@ jobs:
         working-directory: public
         env:
           GH_TOKEN: ${{ secrets.VS_TEMPLATES_REPO_TOKEN }}
-          PR_NUMBER: ${{ inputs.pr_number }}
           BRANCH: ${{ steps.push.outputs.branch }}
         run: |
           set -euo pipefail
@@ -119,7 +141,6 @@ jobs:
         if: steps.push.outputs.patch_failed == 'true'
         env:
           GH_TOKEN: ${{ secrets.VS_TEMPLATES_REPO_TOKEN }}
-          PR_NUMBER: ${{ inputs.pr_number }}
         run: |
           set -euo pipefail
           source_url=$(jq -r '.url' "$RUNNER_TEMP/source-pr.json")
